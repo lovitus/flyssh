@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## v2.0.17 (2026-12-02)
+
+- The Windows GUI queues transfers and file operations, reports progress, and supports cancellation and retry. Remote browsing stays available during transfers.
+- Transfers can compare local and remote SHA-1 digests. The log shows both paths and digests, reports missing results and mismatches, and supports filtering, copying and saving.
+- Interrupted GUI rsync transfers retain partial files for retry. SSH transport and child-process cleanup fixes since v2.0.16 are included.
+
 ## v2.0.16 (2026-09-21)
 
 ### Features / 新功能

@@ -1,1 +1,1 @@
-{"tag":"v2.0.16","verification":"Name/Size/Date sorting and hashes in both panes; native message buffer lifetime regression; twenty packaged GUI runs and downloaded release-binary verification."}
+{"tag":"v2.0.17","verification":"Packaged Windows GUI sorting, file hashes, SCP upload verification, progress and cancellation. Verify downloaded Windows and Linux release assets."}

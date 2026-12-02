@@ -4,6 +4,7 @@ package wingui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"reflect"
@@ -78,7 +79,7 @@ func TestHashChildOutputHelper(t *testing.T) {
 func TestRunChildDrainsCompleteHashOutput(t *testing.T) {
 	t.Setenv("FLYSSH_HASH_TEST_CHILD", "1")
 	a := &app{exe: os.Args[0]}
-	got, code, err := a.runChild([]string{"-test.run=^TestHashChildOutputHelper$"}, true)
+	got, code, err := a.runChild(context.Background(), nil, []string{"-test.run=^TestHashChildOutputHelper$"}, true)
 	want := bytes.Repeat([]byte("checksum output\n"), 100000)
 	if err != nil || code != 0 || !bytes.Equal(got, want) {
 		t.Fatalf("stdout truncated: got %d bytes, want %d; code=%d err=%v", len(got), len(want), code, err)

@@ -1,4 +1,4 @@
-package wingui
+﻿package wingui
 
 import (
 	"errors"
@@ -258,13 +258,13 @@ func TestBuildTransferArgsScenarios(t *testing.T) {
 			name: "rsync upload adds archive", protocol: "rsync", upload: true,
 			sources: []string{`C:\src`}, target: "/tmp/out",
 			wantFlag: "--rsync-upload",
-			wantRaw:  `-avh 'C:\src' '/tmp/out'`,
+			wantRaw:  `-avh --partial-dir=.flyssh-partial --info=progress2 'C:\src' '/tmp/out'`,
 		},
 		{
 			name: "rsync download adds archive", protocol: "rsync", upload: false,
 			sources: []string{"/tmp/src"}, target: `C:\out`,
 			wantFlag: "--rsync-download",
-			wantRaw:  `-avh '/tmp/src' 'C:\out'`,
+			wantRaw:  `-avh --partial-dir=.flyssh-partial --info=progress2 '/tmp/src' 'C:\out'`,
 		},
 	}
 	for _, tt := range tests {

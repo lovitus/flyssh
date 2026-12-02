@@ -47,19 +47,10 @@ func (a *app) hashSelection(requested side) {
 	// Resolve a snapshot now, not after the dialog or inside the worker: later
 	// navigation/selection changes must not change which files get hashed.
 	a.mu.Lock()
-	busy := a.busy
 	targets, err := hashSelectionTargets(a.selection, requested, a.localNav.Current, a.remoteNav.Current)
 	a.mu.Unlock()
-	if busy {
-		return
-	}
 	if err != nil {
 		a.setStatus(err.Error())
-		return
-	}
-	// Reserve the operation before opening a modal dialog. Other remote work
-	// cannot start while the user is choosing an algorithm.
-	if !a.startOperationWithStatus("choose a hash method") {
 		return
 	}
 	method, err := a.promptHashMethod(requested, len(targets))
@@ -69,52 +60,43 @@ func (a *app) hashSelection(requested side) {
 		} else {
 			a.setStatus("hash cancelled")
 		}
-		a.endOperation()
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.mu.Lock()
-	a.hashCancel = cancel
-	canceled := a.operationCanceled || a.closing
-	a.mu.Unlock()
-	if canceled {
-		cancel()
-	}
-	a.setStatus(fmt.Sprintf("hashing %d %s file(s) with %s", len(targets), requested, method))
-	go func() {
-		defer func() {
-			cancel()
-			a.mu.Lock()
-			a.hashCancel = nil
-			a.mu.Unlock()
-			a.endOperation()
-		}()
+	title := fmt.Sprintf("Hash %s (%s): %s", requested, method, summarizePaths(targets, 2))
+	a.enqueue("hash", title, false, func(ctx context.Context, j *job) error {
+		a.setStatus(fmt.Sprintf("hashing %d %s file(s) with %s", len(targets), requested, method))
 		failed := false
 		if requested == sideRemote {
 			commands, err := buildRemoteHashCommands(method, targets)
 			if err != nil {
 				a.setStatus("hash failed: " + err.Error())
-				return
+				return err
 			}
-			for _, command := range commands {
+			for i, command := range commands {
 				if ctx.Err() != nil {
 					break
 				}
+				j.setCount(i, len(commands))
 				args := buildChildArgs(a.rawArgs, "--no-reconnect", "--", command)
-				if _, code, err := a.runChild(args, false); err != nil {
+				if _, code, err := a.runChild(ctx, j, args, false); err != nil && ctx.Err() == nil {
 					failed = true
-					a.appendLogLine(fmt.Sprintf("hash batch failed (%d): %v", code, err))
+					a.appendLogLineLevel(logError, fmt.Sprintf("hash batch failed (%d): %v", code, err))
 				}
 			}
 		} else {
-			for _, target := range targets {
+			for i, target := range targets {
 				if ctx.Err() != nil {
 					break
 				}
+				j.setCount(i, len(targets))
+				j.setDetail(filepath.Base(target))
 				digest, err := hashLocalFile(ctx, method, target)
 				if err != nil {
+					if ctx.Err() != nil {
+						break
+					}
 					failed = true
-					a.appendLogLine(fmt.Sprintf("hash failed for %q: %v", target, err))
+					a.appendLogLineLevel(logError, fmt.Sprintf("hash failed for %q: %v", target, err))
 					continue
 				}
 				a.appendLogLine(formatHashResult(digest, target))
@@ -123,12 +105,15 @@ func (a *app) hashSelection(requested side) {
 		switch {
 		case ctx.Err() != nil:
 			a.setStatus("hash cancelled")
+			return context.Canceled
 		case failed:
 			a.setStatus("hash complete with errors; see Log for individual results")
+			return fmt.Errorf("hash complete with errors")
 		default:
 			a.setStatus(fmt.Sprintf("hash complete: %d file(s), %s", len(targets), method))
+			return nil
 		}
-	}()
+	})
 }
 
 func (a *app) promptHashMethod(selectedSide side, count int) (string, error) {

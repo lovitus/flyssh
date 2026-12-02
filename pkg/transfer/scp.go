@@ -3,6 +3,7 @@ package transfer
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -193,15 +194,80 @@ type scpReporter struct {
 	completed  int
 	bytes      int64
 	enabled    bool
+
+	// Machine-readable progress for the Windows GUI (FLYSSH_GUI_PROGRESS=1).
+	guiProgress bool
+	moved       int64
+	lastEmit    time.Time
+	currentFile string
 }
+
+// GUIProgressEnv enables "@@FLYSSH-PROGRESS {json}" records on stderr so the
+// Windows GUI can show byte-level progress of SCP transfers.
+const GUIProgressEnv = "FLYSSH_GUI_PROGRESS"
+
+const guiProgressPrefix = "@@FLYSSH-PROGRESS "
 
 func newSCPReporter(spec *Spec, cfg scpConfig) *scpReporter {
 	return &scpReporter{
-		mode:       string(spec.Mode),
-		direction:  spec.Direction,
-		totalPaths: len(spec.Sources),
-		enabled:    !cfg.quiet && scpStatusWriter != nil && scpStatusWriterIsTerminal(scpStatusWriter),
+		mode:        string(spec.Mode),
+		direction:   spec.Direction,
+		totalPaths:  len(spec.Sources),
+		enabled:     !cfg.quiet && scpStatusWriter != nil && scpStatusWriterIsTerminal(scpStatusWriter),
+		guiProgress: os.Getenv(GUIProgressEnv) == "1" && scpStatusWriter != nil,
 	}
+}
+
+// emitProgress writes one progress record. Unless force is set it is
+// throttled so a fast transfer cannot flood the pipe.
+func (r *scpReporter) emitProgress(force bool) {
+	if r == nil || !r.guiProgress {
+		return
+	}
+	now := time.Now()
+	if !force && now.Sub(r.lastEmit) < 200*time.Millisecond {
+		return
+	}
+	r.lastEmit = now
+	record, err := json.Marshal(struct {
+		Bytes int64  `json:"bytes"`
+		File  string `json:"file,omitempty"`
+		Files int    `json:"files"`
+	}{r.moved, r.currentFile, r.completed})
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(scpStatusWriter, "%s%s\n", guiProgressPrefix, record)
+}
+
+func (r *scpReporter) beginFile(name string) {
+	if r == nil || !r.guiProgress {
+		return
+	}
+	r.currentFile = name
+	r.emitProgress(true)
+}
+
+// progressReader counts bytes read through it for the reporter.
+type progressReader struct {
+	r        io.Reader
+	reporter *scpReporter
+}
+
+func (p progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 && p.reporter != nil && p.reporter.guiProgress {
+		p.reporter.moved += int64(n)
+		p.reporter.emitProgress(false)
+	}
+	return n, err
+}
+
+func (r *scpReporter) wrap(src io.Reader) io.Reader {
+	if r == nil || !r.guiProgress {
+		return src
+	}
+	return progressReader{r: src, reporter: r}
 }
 
 func (r *scpReporter) start() {
@@ -212,15 +278,17 @@ func (r *scpReporter) start() {
 }
 
 func (r *scpReporter) fileDone(path string, size int64) {
+	r.completed++
+	r.bytes += size
+	r.emitProgress(true)
 	if !r.enabled {
 		return
 	}
-	r.completed++
-	r.bytes += size
 	fmt.Fprintf(scpStatusWriter, "%s (file %d, %s)\n", sanitizeTransferStatusPath(path), r.completed, humanizeBytes(size))
 }
 
 func (r *scpReporter) finish() {
+	r.emitProgress(true)
 	if !r.enabled {
 		return
 	}
@@ -356,7 +424,8 @@ func sendLocalPath(w *bufio.Writer, r *bufio.Reader, source string, cfg scpConfi
 	if err := readSCPAck(r); err != nil {
 		return err
 	}
-	if _, err := io.Copy(w, file); err != nil {
+	reporter.beginFile(source)
+	if _, err := io.Copy(w, reporter.wrap(file)); err != nil {
 		return fmt.Errorf("copy file data: %w", err)
 	}
 	if err := w.WriteByte(0); err != nil {
@@ -611,7 +680,8 @@ func receiveFile(r *bufio.Reader, target string, mode os.FileMode, size int64, t
 	}
 	defer file.Close()
 
-	if _, err := io.CopyN(file, r, size); err != nil {
+	reporter.beginFile(target)
+	if _, err := io.CopyN(file, reporter.wrap(r), size); err != nil {
 		return fmt.Errorf("read file payload: %w", err)
 	}
 	ack, err := r.ReadByte()

@@ -197,7 +197,16 @@ func TestWindowsGUIHashes(t *testing.T) {
 	t.Log("Packaged Windows executable: layout, selection, chooser/cancel, all six algorithms on both panes, SSH execution, and partial failures passed")
 }
 
+// hashFixtureExecHook lets one test serve selected remote commands in-process
+// (for example an SCP sink) instead of handing them to Git Bash.
+type hashFixtureExecHook func(command string, channel ssh.Channel, directory string) (handled bool, status uint32)
+
 func startHashSSHFixture(t *testing.T, bash, directory string) string {
+	t.Helper()
+	return startSSHFixtureWithHook(t, bash, directory, nil)
+}
+
+func startSSHFixtureWithHook(t *testing.T, bash, directory string, hook hashFixtureExecHook) string {
 	t.Helper()
 	_, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -278,8 +287,17 @@ func startHashSSHFixture(t *testing.T, bash, directory string) string {
 								return
 							}
 							_ = req.Reply(true, nil)
+							if hook != nil {
+								if handled, status := hook(payload.Command, channel, directory); handled {
+									_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+									return
+								}
+							}
 							runCtx, stop := context.WithTimeout(ctx, 30*time.Second)
-							cmd := exec.CommandContext(runCtx, bash, "--noprofile", "--norc", "-c", payload.Command)
+							// Feed the SSH command as shell input so Windows/MSYS argv quoting
+							// cannot reinterpret multiline scripts or quoted Unicode paths.
+							cmd := exec.CommandContext(runCtx, bash, "--noprofile", "--norc", "-s")
+							cmd.Stdin = strings.NewReader(payload.Command + "\n")
 							cmd.Env, cmd.Dir = env, directory
 							cmd.Stdout, cmd.Stderr = channel, channel.Stderr()
 							err := cmd.Run()

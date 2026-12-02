@@ -440,6 +440,10 @@ GUI 支持：
 - delete selected local or remote items after confirmation / 确认后删除选中的本地或远端项目
 - rename or move one selected local or remote item by editing its full path / 通过编辑完整路径重命名或移动单个选中的本地或远端项目
 - remote size, modification time, and best-effort Unix `mode user:group`; unknown remote size/time is shown as `?` / 显示远端大小、修改时间，以及 best-effort 的 Unix `mode user:group`；未知的远端大小/时间显示为 `?`
+- every operation runs as a background task: queued instead of blocking, live progress (bytes, speed, ETA), per-task Stop / Retry, a searchable levelled log, context menus and keyboard shortcuts / 所有操作都是后台任务：排队而不阻塞，实时进度（字节、速度、剩余时间），可单独停止/重试，日志可分级、搜索、复制、保存，另有右键菜单和快捷键
+- after an upload or download it prints the `sha1sum` of the local and remote copy of every file and compares them (toggle: *Verify SHA-1 after transfer*) / 上传或下载完成后打印本地与远端对应文件的 `sha1sum` 并比对（可用“Verify SHA-1 after transfer”开关控制）
+
+See [GUI tasks, progress and verification](docs/gui-tasks-and-verification.md). / 详见[GUI 任务、进度与校验](docs/gui-tasks-and-verification.md)。
 
 Authentication, host-key, passphrase, and MFA prompts still happen in the terminal. Keep the launching console visible while the GUI is running.
 
@@ -450,6 +454,10 @@ Transfer caveat:
 传输注意事项：
 
 - On permission-restricted targets, `rsync` upload may return exit code `23` while files are already transferred. This is a remote filesystem behavior, not a FlySsh protocol failure. / 在权限受限目标机上，`rsync` 上传可能返回 `23`，但文件内容已到达。这通常是目标文件系统行为，不是 FlySsh 协议失败。
+
+WinGUI rsync keeps recoverable data in reserved `.flyssh-partial` directories. Retry the same sources to the same destination to reuse any saved partial data. Unknown reserved-name paths are refused before transfer; cancellation/window close may prevent saving data. See [recovery behavior and limitations](docs/rsync-resume.md).
+
+WinGUI rsync 使用保留目录 `.flyssh-partial` 保存可恢复数据；选择相同源和目标重试，可复用已保存的部分数据。传输前会拒绝未知的同名文件或目录；取消/关闭窗口可能来不及保存。直接传入目标根的普通文件会预先登记缓存，递归子目录的新缓存仍可能因持续断网而未能登记。详见[恢复机制和限制](docs/rsync-resume.md)。
 
 ### Windows rsync prerequisites / Windows rsync 前置条件
 

@@ -2,6 +2,7 @@ package wingui
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -74,8 +75,10 @@ func TestRunChildDrainsDespiteBlockedTerminalAndKeepsCapture(t *testing.T) {
 			err  error
 		}
 		done := make(chan result, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		go func() {
-			data, code, err := a.runChild([]string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-output-helper"}, capture)
+			data, code, err := a.runChild(ctx, nil, []string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-output-helper"}, capture)
 			done <- result{data, code, err}
 		}()
 		select {
@@ -87,14 +90,14 @@ func TestRunChildDrainsDespiteBlockedTerminalAndKeepsCapture(t *testing.T) {
 				t.Fatalf("capture truncated: %d", len(got.data))
 			}
 		case <-time.After(45 * time.Second):
-			a.killCurrent()
+			cancel()
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
 			}
 			t.Fatal("blocked terminal stopped child drain")
 		}
-		if len(a.logPending.take()) > guiPendingLogBytes {
+		if len(a.logQueue.take()) > 4000 {
 			t.Fatal("GUI pending log exceeded bound")
 		}
 	}
@@ -108,8 +111,10 @@ func TestRunChildBoundsPipeHeldAfterExitAndPreservesExitStatus(t *testing.T) {
 		err  error
 	}
 	done := make(chan result, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		data, code, err := a.runChild([]string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-held-pipe-helper"}, true)
+		data, code, err := a.runChild(ctx, nil, []string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-held-pipe-helper"}, true)
 		done <- result{data, code, err}
 	}()
 	select {
@@ -125,51 +130,68 @@ func TestRunChildBoundsPipeHeldAfterExitAndPreservesExitStatus(t *testing.T) {
 			t.Fatalf("exit or pipe failure lost: code=%d err=%v", got.code, got.err)
 		}
 	case <-time.After(45 * time.Second):
-		a.killCurrent()
+		cancel()
 		t.Fatal("held write handle prevented child cleanup")
 	}
 }
 
-func TestPublishChildKillsAlreadyCancelledOperation(t *testing.T) {
+func TestWatchChildKillsChildWhenContextIsCancelled(t *testing.T) {
 	child, _, _, err := startChild(os.Args[0], []string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-wait-helper"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer child.closePipes()
-	a := &app{operationCanceled: true}
-	a.publishChild(child)
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := watchChild(ctx, child)
+	defer stop()
 	done := make(chan error, 1)
 	go func() { done <- child.wait() }()
+	cancel()
 	select {
 	case <-done:
 		// Closing a kill-on-close Windows Job may report exit status zero;
 		// bounded process termination is the cancellation contract.
 	case <-time.After(5 * time.Second):
 		child.kill()
-		t.Fatal("cancelled child survived publication")
-	}
-	if a.current != nil {
-		t.Fatal("cancelled child was published")
+		t.Fatal("cancelled child survived")
 	}
 }
 
-func TestRunChildHonorsCancellationBeforePublication(t *testing.T) {
-	a := &app{exe: os.Args[0], operationCanceled: true}
-	done := make(chan struct{})
+func TestRunChildHonorsCancellationBeforeStart(t *testing.T) {
+	a := &app{exe: os.Args[0]}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
 	go func() {
-		_, _, _ = a.runChild([]string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-output-helper"}, true)
-		close(done)
+		_, _, err := a.runChild(ctx, nil, []string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-output-helper"}, true)
+		done <- err
 	}()
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
 	case <-time.After(5 * time.Second):
-		a.killCurrent()
-		t.Fatal("cancelled publication did not finish")
+		t.Fatal("cancelled run did not return")
 	}
-	a.mu.Lock()
-	current := a.current
-	a.mu.Unlock()
-	if current != nil {
-		t.Fatal("cancelled child remained published")
+}
+
+func TestRunChildStopsRunningChildWhenJobIsCancelled(t *testing.T) {
+	a := &app{exe: os.Args[0]}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := a.runChild(ctx, nil, []string{"-test.run=^TestGUIOutputHelperProcess$", "--", "flyssh-wait-helper"}, false)
+		done <- err
+	}()
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("running child was not stopped by cancellation")
 	}
 }

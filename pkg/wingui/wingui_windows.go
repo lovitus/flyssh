@@ -3,10 +3,7 @@
 package wingui
 
 import (
-	"bufio"
 	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -48,8 +45,8 @@ const (
 )
 
 const (
-	buttonHeight         = 44
-	transferButtonHeight = 56
+	buttonHeight         = 30
+	transferButtonHeight = 52
 	transferTopGap       = 12
 	logMinHeight         = 46
 	logMaxHeight         = 86
@@ -65,11 +62,11 @@ const (
 )
 
 func appFont() Font {
-	return Font{PointSize: 10}
+	return Font{Family: "Segoe UI", PointSize: 9}
 }
 
 func buttonFont() Font {
-	return Font{PointSize: 11, Bold: true}
+	return Font{Family: "Segoe UI", PointSize: 10, Bold: true}
 }
 
 func listFont() Font {
@@ -226,8 +223,8 @@ type app struct {
 	exe     string
 
 	mw                  *walk.MainWindow
-	status              *walk.LineEdit
-	summary             *walk.LineEdit
+	status              *walk.Label
+	summary             *walk.Label
 	localPath           *walk.LineEdit
 	remotePath          *walk.LineEdit
 	localLB             *walk.ListBox
@@ -251,11 +248,27 @@ type app struct {
 	secureButton        *walk.PushButton
 	log                 *walk.TextEdit
 
-	logPending           pendingLog
-	logText              string // UI thread only
+	// Activity, progress and log tooling.
+	jobs          *jobManager
+	jobTable      *walk.TableView
+	jobModel      *jobTableModel
+	progress      *walk.ProgressBar
+	progressText  *walk.Label
+	stopButton    *walk.PushButton
+	stopAllButton *walk.PushButton
+	retryButton   *walk.PushButton
+	verifyCheck   *walk.CheckBox
+	logLevelButton *walk.PushButton
+	logSearch     *walk.LineEdit
+	logAutoScroll *walk.CheckBox
+	logs          *logStore
+	logQueue      logQueue
+	logLevelIndex int    // guarded by mu
+	logQuery      string // guarded by mu
+
+	jobRefreshScheduled  bool   // guarded by mu
 	terminalDropped      uint64 // guarded by mu
 	closing              bool   // guarded by mu
-	operationCanceled    bool   // guarded by mu, reset by startOperation
 	mu                   sync.Mutex
 	localNav             navState
 	remoteNav            navState
@@ -266,10 +279,8 @@ type app struct {
 	localSortDescending  bool
 	remoteSortDescending bool
 	selection            selectionState
-	busy                 bool
+	lastPane             side
 	rsyncAvailable       bool
-	current              *childProcess
-	hashCancel           context.CancelFunc
 	shellClients         map[shellClientKind]string
 	shellGateway         *activeShellGateway
 	suppressSelection    bool
@@ -296,146 +307,13 @@ func Run(opts *cli.Options, rawArgs []string) error {
 		rsyncAvailable: rsyncErr == nil,
 		localSortMode:  sortByName,
 		remoteSortMode: sortByName,
+		logs:           newLogStore(20000),
+		jobModel:       &jobTableModel{},
+		lastPane:       sideLocal,
+		logLevelIndex:  1, // Info+: hide launcher diagnostics until "All" is chosen
 	}
+	a.jobs = newJobManager(a.onJobsChanged)
 	return a.run()
-}
-
-func (a *app) run() error {
-	if err := (MainWindow{
-		AssignTo: &a.mw,
-		Title:    "FlySSH Transfer",
-		MinSize:  Size{Width: 980, Height: 680},
-		Font:     appFont(),
-		Layout:   VBox{Margins: Margins{Left: 8, Top: 6, Right: 8, Bottom: 6}, Spacing: 4},
-		Children: []Widget{
-			Composite{Layout: Grid{Columns: 2, MarginsZero: true, Spacing: 4}, Children: []Widget{
-				Label{Text: "Connection"},
-				LineEdit{AssignTo: &a.summary, ReadOnly: true},
-				Label{Text: "Status"},
-				LineEdit{AssignTo: &a.status, ReadOnly: true},
-			}},
-			Composite{Layout: HBox{MarginsZero: true, Spacing: 6}, StretchFactor: 8, Children: []Widget{
-				Composite{Layout: VBox{MarginsZero: true, Spacing: 4}, StretchFactor: 1, Children: []Widget{
-					Composite{Layout: HBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
-						Label{Text: "Local"},
-						PushButton{Text: "Back", Font: buttonFont(), MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: a.localBack},
-						PushButton{Text: "Forward", Font: buttonFont(), MinSize: Size{Width: 82, Height: buttonHeight}, MaxSize: Size{Width: 82}, OnClicked: a.localForward},
-						PushButton{Text: "Up", Font: buttonFont(), MinSize: Size{Width: 52, Height: buttonHeight}, MaxSize: Size{Width: 52}, OnClicked: a.localUp},
-						PushButton{Text: "Refresh", Font: buttonFont(), MinSize: Size{Width: 82, Height: buttonHeight}, MaxSize: Size{Width: 82}, OnClicked: a.refreshLocal},
-						Label{Text: "Sort"},
-						ComboBox{AssignTo: &a.localSort, Model: sortModeLabels(), CurrentIndex: 0, ToolTipText: "Sort by name, file size or modification date", MinSize: Size{Width: 78}, MaxSize: Size{Width: 78}, OnCurrentIndexChanged: a.localSortChanged},
-						PushButton{AssignTo: &a.localSortDirection, Text: "Asc", ToolTipText: sortDirectionToolTip(sortByName, false), MinSize: Size{Width: 52, Height: buttonHeight}, MaxSize: Size{Width: 52}, OnClicked: func() { a.reversePaneSort(sideLocal) }},
-					}},
-					Composite{Layout: HBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
-						LineEdit{AssignTo: &a.localPath, StretchFactor: 1, OnKeyDown: func(key walk.Key) {
-							if key == walk.KeyReturn {
-								a.gotoLocalPath(a.localPath.Text())
-							}
-						}},
-						PushButton{AssignTo: &a.localNewDir, Text: "+Dir", Font: buttonFont(), MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: func() { a.newDirectory(sideLocal) }},
-						PushButton{AssignTo: &a.localHash, Text: "Hash", Font: buttonFont(), Enabled: false, ToolTipText: "Calculate checksums for selected files", MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: func() { a.hashSelection(sideLocal) }},
-						PushButton{AssignTo: &a.localRename, Text: "MV", Font: buttonFont(), MinSize: Size{Width: 48, Height: buttonHeight}, MaxSize: Size{Width: 48}, OnClicked: func() { a.renameSelection(sideLocal) }},
-						PushButton{AssignTo: &a.localDelete, Text: "Del", Font: buttonFont(), MinSize: Size{Width: 48, Height: buttonHeight}, MaxSize: Size{Width: 48}, OnClicked: func() { a.deleteSelection(sideLocal) }},
-					}},
-					ListBox{AssignTo: &a.localLB, Font: listFont(), MultiSelection: true, StretchFactor: 1,
-						OnSelectedIndexesChanged: a.localSelectionChanged,
-						OnItemActivated:          a.localActivate},
-				}},
-				Composite{Layout: VBox{MarginsZero: true, Spacing: 8}, MinSize: Size{Width: 150}, MaxSize: Size{Width: 150}, Children: []Widget{
-					VSpacer{Size: transferTopGap},
-					VSpacer{},
-					PushButton{AssignTo: &a.scpButton, Text: "SCP Transfer", Font: buttonFont(), MinSize: Size{Width: 140, Height: transferButtonHeight}, OnClicked: func() { a.startTransfer("scp") }},
-					PushButton{AssignTo: &a.rsyncButton, Text: "rsync Transfer", Font: buttonFont(), MinSize: Size{Width: 140, Height: transferButtonHeight}, OnClicked: func() { a.startTransfer("rsync") }},
-					VSpacer{},
-				}},
-				Composite{Layout: VBox{MarginsZero: true, Spacing: 4}, StretchFactor: 1, Children: []Widget{
-					Composite{Layout: HBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
-						Label{Text: "Remote"},
-						PushButton{Text: "Back", Font: buttonFont(), MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: a.remoteBack},
-						PushButton{Text: "Forward", Font: buttonFont(), MinSize: Size{Width: 82, Height: buttonHeight}, MaxSize: Size{Width: 82}, OnClicked: a.remoteForward},
-						PushButton{Text: "Up", Font: buttonFont(), MinSize: Size{Width: 52, Height: buttonHeight}, MaxSize: Size{Width: 52}, OnClicked: a.remoteUp},
-						PushButton{Text: "Refresh", Font: buttonFont(), MinSize: Size{Width: 82, Height: buttonHeight}, MaxSize: Size{Width: 82}, OnClicked: a.refreshRemote},
-						Label{Text: "Sort"},
-						ComboBox{AssignTo: &a.remoteSort, Model: sortModeLabels(), CurrentIndex: 0, ToolTipText: "Sort by name, file size or modification date", MinSize: Size{Width: 78}, MaxSize: Size{Width: 78}, OnCurrentIndexChanged: a.remoteSortChanged},
-						PushButton{AssignTo: &a.remoteSortDirection, Text: "Asc", ToolTipText: sortDirectionToolTip(sortByName, false), MinSize: Size{Width: 52, Height: buttonHeight}, MaxSize: Size{Width: 52}, OnClicked: func() { a.reversePaneSort(sideRemote) }},
-					}},
-					Composite{Layout: HBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
-						LineEdit{AssignTo: &a.remotePath, StretchFactor: 1, OnKeyDown: func(key walk.Key) {
-							if key == walk.KeyReturn {
-								a.gotoRemotePath(a.remotePath.Text())
-							}
-						}},
-						PushButton{AssignTo: &a.remoteNewDir, Text: "+Dir", Font: buttonFont(), MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: func() { a.newDirectory(sideRemote) }},
-						PushButton{AssignTo: &a.remoteHash, Text: "Hash", Font: buttonFont(), Enabled: false, ToolTipText: "Calculate checksums for selected files", MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: func() { a.hashSelection(sideRemote) }},
-						PushButton{AssignTo: &a.remoteRename, Text: "MV", Font: buttonFont(), MinSize: Size{Width: 48, Height: buttonHeight}, MaxSize: Size{Width: 48}, OnClicked: func() { a.renameSelection(sideRemote) }},
-						PushButton{AssignTo: &a.remoteDelete, Text: "Del", Font: buttonFont(), MinSize: Size{Width: 48, Height: buttonHeight}, MaxSize: Size{Width: 48}, OnClicked: func() { a.deleteSelection(sideRemote) }},
-					}},
-					ListBox{AssignTo: &a.remoteLB, Font: listFont(), MultiSelection: true, StretchFactor: 1,
-						OnSelectedIndexesChanged: a.remoteSelectionChanged,
-						OnItemActivated:          a.remoteActivate},
-				}},
-			}},
-			Composite{Layout: HBox{MarginsZero: true, Spacing: 4}, Children: []Widget{
-				Label{Text: "Log"},
-				PushButton{Text: "Clear", Font: buttonFont(), MinSize: Size{Width: 64, Height: buttonHeight}, MaxSize: Size{Width: 64}, OnClicked: a.clearLog},
-				HSpacer{},
-				Label{Text: "Open Shell"},
-				PushButton{AssignTo: &a.puttyButton, Text: "PuTTY", Font: buttonFont(), ToolTipText: shellClientToolTip(shellClientPuTTY, a.shellClients[shellClientPuTTY]), MinSize: Size{Width: 72, Height: buttonHeight}, MaxSize: Size{Width: 72}, OnClicked: func() { a.openShell(shellClientPuTTY) }},
-				PushButton{AssignTo: &a.xshellButton, Text: "Xshell", Font: buttonFont(), ToolTipText: shellClientToolTip(shellClientXshell, a.shellClients[shellClientXshell]), MinSize: Size{Width: 72, Height: buttonHeight}, MaxSize: Size{Width: 72}, OnClicked: func() { a.openShell(shellClientXshell) }},
-				PushButton{AssignTo: &a.secureButton, Text: "SecureCRT", Font: buttonFont(), ToolTipText: shellClientToolTip(shellClientSecureCRT, a.shellClients[shellClientSecureCRT]), MinSize: Size{Width: 96, Height: buttonHeight}, MaxSize: Size{Width: 96}, OnClicked: func() { a.openShell(shellClientSecureCRT) }},
-			}},
-			TextEdit{AssignTo: &a.log, ReadOnly: true, VScroll: true, HScroll: true, MinSize: Size{Height: logMinHeight}, MaxSize: Size{Height: logMaxHeight}},
-		},
-	}).Create(); err != nil {
-		return err
-	}
-	a.mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
-		a.mu.Lock()
-		a.closing = true
-		a.mu.Unlock()
-		a.logPending.clear(true)
-		a.killCurrent()
-		a.killShellGateway()
-	})
-	a.remoteLB.DropFiles().Attach(a.remoteDropFiles)
-	a.summary.SetText(connectionSummary(a.opts))
-	a.localPath.SetText(a.localNav.Current)
-	if !a.rsyncAvailable {
-		a.appendLogLine("rsync disabled: local rsync binary was not found in supported locations")
-	}
-	for _, kind := range []shellClientKind{shellClientPuTTY, shellClientXshell, shellClientSecureCRT} {
-		if a.shellClients[kind] == "" {
-			a.appendLogLine(shellClientName(kind) + " not found; click its Open Shell button to locate the executable")
-		}
-	}
-	a.refreshLocal()
-	a.setButtons()
-	go a.initializeRemote()
-	a.mw.Run()
-	return nil
-}
-
-func (a *app) initializeRemote() {
-	if !a.startOperation() {
-		return
-	}
-	defer a.endOperation()
-	home, err := a.runBrowseHome()
-	target := strings.TrimSpace(home)
-	if err != nil || target == "" {
-		if err != nil {
-			a.appendLogLine("remote HOME failed: " + err.Error())
-		}
-		target = "/tmp"
-	}
-	if err := a.loadRemoteUnderOperation(target); err != nil {
-		a.setStatus("remote list failed: " + err.Error())
-		return
-	}
-	a.mu.Lock()
-	a.remoteNav = navState{Current: target}
-	a.mu.Unlock()
-	a.setStatus("ready")
 }
 
 func (a *app) refreshLocal() {
@@ -449,63 +327,6 @@ func (a *app) refreshLocal() {
 		return
 	}
 	a.replacePaneItems(sideLocal, dir, items)
-}
-
-func (a *app) refreshRemote() {
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		a.mu.Lock()
-		dir := a.remoteNav.Current
-		a.mu.Unlock()
-		if err := a.loadRemoteUnderOperation(dir); err != nil {
-			a.setStatus("remote list failed: " + err.Error())
-		}
-	}()
-}
-
-func (a *app) loadRemoteUnderOperation(dir string) error {
-	if dir == "" {
-		return fmt.Errorf("empty remote directory")
-	}
-	items, err := a.runBrowseList(dir)
-	if err != nil {
-		return err
-	}
-	entries := make([]fileEntry, 0, len(items))
-	for _, item := range items {
-		entries = append(entries, fileEntry{
-			Name:    item.Name,
-			IsDir:   item.IsDir,
-			Size:    item.Size,
-			MTime:   item.MTime,
-			Mode:    item.Mode,
-			User:    item.User,
-			Group:   item.Group,
-			Display: formatEntryDisplay(item.Name, item.IsDir, item.Size, item.MTime, item.Mode, item.User, item.Group),
-		})
-	}
-	a.replacePaneItems(sideRemote, dir, entries)
-	return nil
-}
-
-func (a *app) runBrowseHome() (string, error) {
-	out, _, err := a.runChild(buildChildArgs(a.rawArgs, "--gui-internal-home"), true)
-	return string(out), err
-}
-
-func (a *app) runBrowseList(dir string) ([]remoteEntry, error) {
-	out, _, err := a.runChild(buildChildArgs(a.rawArgs, "--gui-internal-list", dir), true)
-	if err != nil {
-		return nil, err
-	}
-	var entries []remoteEntry
-	if err := json.Unmarshal(out, &entries); err != nil {
-		return nil, err
-	}
-	return entries, nil
 }
 
 func (a *app) gotoLocalPath(dir string) {
@@ -522,28 +343,6 @@ func (a *app) gotoLocalPath(dir string) {
 	a.localNav = next
 	a.mu.Unlock()
 	a.refreshLocal()
-}
-
-func (a *app) gotoRemotePath(dir string) {
-	a.mu.Lock()
-	next := a.remoteNav
-	current := a.remoteNav.Current
-	a.mu.Unlock()
-	next.commit(dir)
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		if err := a.loadRemoteUnderOperation(dir); err != nil {
-			a.setStatus("remote path failed: " + err.Error())
-			a.ui(func() { a.remotePath.SetText(current) })
-			return
-		}
-		a.mu.Lock()
-		a.remoteNav = next
-		a.mu.Unlock()
-	}()
 }
 
 func (a *app) localBack() {
@@ -616,23 +415,6 @@ func (a *app) remoteUp() {
 	a.gotoRemotePath(remoteParent(current))
 }
 
-func (a *app) tryRemoteNav(next navState, dir, previous string) {
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		if err := a.loadRemoteUnderOperation(dir); err != nil {
-			a.setStatus("remote path failed: " + err.Error())
-			a.ui(func() { a.remotePath.SetText(previous) })
-			return
-		}
-		a.mu.Lock()
-		a.remoteNav = next
-		a.mu.Unlock()
-	}()
-}
-
 func (a *app) localActivate() {
 	a.mu.Lock()
 	items := append([]fileEntry(nil), a.localItems...)
@@ -697,6 +479,9 @@ func (a *app) applySelection(selectedSide side, indexes []int, entries []fileEnt
 	sel, normalized, err := selectionFromIndexes(selectedSide, indexes, entries)
 	a.mu.Lock()
 	a.selection = sel
+	if sel.Side != sideNone {
+		a.lastPane = sel.Side
+	}
 	a.mu.Unlock()
 	if err != nil {
 		a.setStatus(err.Error())
@@ -758,68 +543,11 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-func (a *app) startTransfer(protocol string) {
-	a.mu.Lock()
-	selection := a.selection
-	localDir := a.localNav.Current
-	remoteDir := a.remoteNav.Current
-	a.mu.Unlock()
-
-	upload := selection.Side == sideLocal
-	sources, target, err := transferPaths(selection, localDir, remoteDir)
-	if err != nil {
-		a.setStatus(err.Error())
-		return
-	}
-	flag, raw, err := buildTransferArgs(protocol, upload, selection.hasDir(), sources, target)
-	if err != nil {
-		a.setStatus(err.Error())
-		return
-	}
-	args := buildChildArgs(a.rawArgs, flag, raw)
-	a.runTransferArgs(args)
-}
-
-func (a *app) startUpload(protocol string, sources []string, hasDir bool, remoteDir string) {
-	flag, raw, err := buildTransferArgs(protocol, true, hasDir, sources, remoteDir)
-	if err != nil {
-		a.setStatus(err.Error())
-		return
-	}
-	args := buildChildArgs(a.rawArgs, flag, raw)
-	a.runTransferArgs(args)
-}
-
-func (a *app) runTransferArgs(args []string) {
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		_, code, err := a.runChild(args, false)
-		if err != nil {
-			a.setStatus(fmt.Sprintf("transfer failed (%d): %v", code, err))
-			return
-		}
-		a.setStatus("transfer complete")
-		a.refreshLocal()
-		a.mu.Lock()
-		currentRemote := a.remoteNav.Current
-		a.mu.Unlock()
-		_ = a.loadRemoteUnderOperation(currentRemote)
-	}()
-}
-
 func (a *app) remoteDropFiles(paths []string) {
 	a.mu.Lock()
-	busy := a.busy
 	remoteDir := a.remoteNav.Current
 	rsyncAvailable := a.rsyncAvailable
 	a.mu.Unlock()
-	if busy {
-		a.setDropStatus("drop ignored: operation already running")
-		return
-	}
 	if remoteDir == "" {
 		a.setDropStatus("drop ignored: remote directory is not ready")
 		return
@@ -832,7 +560,7 @@ func (a *app) remoteDropFiles(paths []string) {
 	}
 	protocol := a.promptDropUploadProtocol(summary, remoteDir, rsyncAvailable)
 	if protocol == "" {
-		a.appendLogLine("drop upload cancelled")
+		a.appendLogLineLevel(logWarn, "drop upload cancelled")
 		return
 	}
 	a.startUpload(protocol, sources, hasDir, remoteDir)
@@ -984,47 +712,6 @@ func (a *app) promptNewDirName(selectedSide side, currentDir string) (string, bo
 	return name, true
 }
 
-func (a *app) runLocalNewDir(target string) {
-	go func() {
-		if !a.startOperationWithStatus("creating local folder") {
-			return
-		}
-		defer a.endOperation()
-		a.appendLogLine("mkdir local: " + target)
-		if err := os.Mkdir(target, 0755); err != nil {
-			a.setStatus("create folder failed: " + err.Error())
-			return
-		}
-		a.setStatus("create folder complete")
-		a.refreshLocal()
-	}()
-}
-
-func (a *app) runRemoteNewDir(target string) {
-	command, err := buildRemoteMkdirCommand(target)
-	if err != nil {
-		a.setStatus(err.Error())
-		return
-	}
-	args := buildChildArgs(a.rawArgs, "--no-reconnect", "--", command)
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		_, code, err := a.runChild(args, false)
-		if err != nil {
-			a.setStatus(fmt.Sprintf("create folder failed (%d): %v", code, err))
-			return
-		}
-		a.setStatus("create folder complete")
-		a.mu.Lock()
-		currentRemote := a.remoteNav.Current
-		a.mu.Unlock()
-		_ = a.loadRemoteUnderOperation(currentRemote)
-	}()
-}
-
 func (a *app) deleteSelection(requestedSide side) {
 	a.mu.Lock()
 	selection := a.selection
@@ -1088,49 +775,6 @@ func (a *app) promptDeleteConfirm(selectedSide side, targets []string) bool {
 	}
 	defer dlg.Dispose()
 	return dlg.Run() == deleteConfirm
-}
-
-func (a *app) runLocalDelete(targets []string) {
-	go func() {
-		if !a.startOperationWithStatus("deleting local selection") {
-			return
-		}
-		defer a.endOperation()
-		for _, target := range targets {
-			a.appendLogLine("delete local: " + target)
-			if err := os.RemoveAll(target); err != nil {
-				a.setStatus("delete failed: " + err.Error())
-				return
-			}
-		}
-		a.setStatus("delete complete")
-		a.refreshLocal()
-	}()
-}
-
-func (a *app) runRemoteDelete(targets []string) {
-	command, err := buildRemoteDeleteCommand(targets)
-	if err != nil {
-		a.setStatus(err.Error())
-		return
-	}
-	args := buildChildArgs(a.rawArgs, "--no-reconnect", "--", command)
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		_, code, err := a.runChild(args, false)
-		if err != nil {
-			a.setStatus(fmt.Sprintf("delete failed (%d): %v", code, err))
-			return
-		}
-		a.setStatus("delete complete")
-		a.mu.Lock()
-		currentRemote := a.remoteNav.Current
-		a.mu.Unlock()
-		_ = a.loadRemoteUnderOperation(currentRemote)
-	}()
 }
 
 func (a *app) renameSelection(requestedSide side) {
@@ -1226,47 +870,6 @@ func (a *app) promptRenameTarget(selectedSide side, source string) (string, bool
 	return target, true
 }
 
-func (a *app) runLocalRename(source, target string) {
-	go func() {
-		if !a.startOperationWithStatus("renaming local selection") {
-			return
-		}
-		defer a.endOperation()
-		a.appendLogLine("rename local: " + source + " -> " + target)
-		if err := os.Rename(source, target); err != nil {
-			a.setStatus("rename failed: " + err.Error())
-			return
-		}
-		a.setStatus("rename complete")
-		a.refreshLocal()
-	}()
-}
-
-func (a *app) runRemoteRename(source, target string) {
-	command, err := buildRemoteRenameCommand(source, target)
-	if err != nil {
-		a.setStatus(err.Error())
-		return
-	}
-	args := buildChildArgs(a.rawArgs, "--no-reconnect", "--", command)
-	go func() {
-		if !a.startOperation() {
-			return
-		}
-		defer a.endOperation()
-		_, code, err := a.runChild(args, false)
-		if err != nil {
-			a.setStatus(fmt.Sprintf("rename failed (%d): %v", code, err))
-			return
-		}
-		a.setStatus("rename complete")
-		a.mu.Lock()
-		currentRemote := a.remoteNav.Current
-		a.mu.Unlock()
-		_ = a.loadRemoteUnderOperation(currentRemote)
-	}()
-}
-
 func transferPaths(sel selectionState, localDir, remoteDir string) ([]string, string, error) {
 	names, err := sel.names()
 	if err != nil {
@@ -1356,61 +959,6 @@ func newRemoteDirTarget(currentDir, name string) (string, error) {
 	return remoteJoin(currentDir, name), nil
 }
 
-func (a *app) startOperation() bool {
-	return a.startOperationWithStatus(promptNotice)
-}
-
-func (a *app) startOperationWithStatus(status string) bool {
-	a.mu.Lock()
-	if a.busy || a.closing {
-		a.mu.Unlock()
-		return false
-	}
-	a.busy = true
-	a.operationCanceled = false
-	a.mu.Unlock()
-	a.setStatus(status)
-	a.setButtons()
-	return true
-}
-
-func (a *app) endOperation() {
-	a.mu.Lock()
-	a.busy = false
-	a.current = nil
-	a.mu.Unlock()
-	a.setButtons()
-}
-
-func (a *app) openShell(kind shellClientKind) {
-	executable, ok := a.resolveShellClientExecutable(kind)
-	if !ok {
-		return
-	}
-	go func() {
-		if !a.startOperationWithStatus("opening " + shellClientName(kind)) {
-			return
-		}
-		defer a.endOperation()
-
-		shellGateway, err := a.ensureShellGateway()
-		if err != nil {
-			a.setStatus("open shell failed: " + err.Error())
-			return
-		}
-		args, err := buildExternalShellArgs(kind, shellGateway.info, shellGateway.user, shellGateway.password)
-		if err != nil {
-			a.setStatus("open shell failed: " + err.Error())
-			return
-		}
-		if err := launchExternalShell(executable, args); err != nil {
-			a.setStatus("open " + shellClientName(kind) + " failed: " + err.Error())
-			return
-		}
-		a.setStatus(shellClientName(kind) + " opened through local FlySSH gateway")
-	}()
-}
-
 func (a *app) resolveShellClientExecutable(kind shellClientKind) (string, bool) {
 	a.mu.Lock()
 	executable := a.shellClients[kind]
@@ -1466,105 +1014,6 @@ func (a *app) shellClientButton(kind shellClientKind) *walk.PushButton {
 	}
 }
 
-func (a *app) ensureShellGateway() (*activeShellGateway, error) {
-	a.mu.Lock()
-	if active := a.shellGateway; active != nil {
-		a.mu.Unlock()
-		return active, nil
-	}
-	a.mu.Unlock()
-
-	user, password, err := randomShellGatewayCredential()
-	if err != nil {
-		return nil, err
-	}
-	args, err := buildShellGatewayArgs(a.rawArgs, user, password)
-	if err != nil {
-		return nil, err
-	}
-	a.setStatus("starting local shell gateway; answer prompts in terminal if shown")
-	a.appendMainLogLine("command: " + formatChildCommand(a.exe, args))
-	child, stdout, stderr, err := startChild(a.exe, args)
-	if err != nil {
-		return nil, err
-	}
-	a.publishChild(child)
-	a.appendMainLogLine("spawn: " + childDescription(args))
-
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		a.copyChildLog(child, os.Stderr, stderr, "child stderr")
-	}()
-
-	reader := bufio.NewReader(stdout)
-	line, readErr := reader.ReadBytes('\n')
-	if readErr != nil {
-		child.kill()
-		waitErr := child.wait()
-		child.closePipes()
-		<-stderrDone
-		a.clearCurrentChild(child)
-		if waitErr != nil {
-			return nil, fmt.Errorf("shell gateway exited before ready: %w", waitErr)
-		}
-		return nil, fmt.Errorf("read shell gateway readiness: %w", readErr)
-	}
-
-	var info shellGatewayInfo
-	if err := json.Unmarshal(bytes.TrimSpace(line), &info); err != nil {
-		child.kill()
-		_ = child.wait()
-		child.closePipes()
-		<-stderrDone
-		a.clearCurrentChild(child)
-		return nil, fmt.Errorf("parse shell gateway readiness: %w", err)
-	}
-	if info.Port < 1 || info.Port > 65535 || len(info.HostKeys) == 0 {
-		child.kill()
-		_ = child.wait()
-		child.closePipes()
-		<-stderrDone
-		a.clearCurrentChild(child)
-		return nil, fmt.Errorf("invalid shell gateway readiness")
-	}
-
-	active := &activeShellGateway{child: child, info: info, user: user, password: password}
-	a.mu.Lock()
-	if a.current == child {
-		a.current = nil
-	}
-	canceled := a.operationCanceled || a.closing
-	if !canceled {
-		a.shellGateway = active
-	}
-	a.mu.Unlock()
-	if canceled {
-		child.kill()
-		_ = child.wait()
-		child.closePipes()
-		<-stderrDone
-		return nil, context.Canceled
-	}
-	a.appendMainLogLine(fmt.Sprintf("shell gateway ready on 127.0.0.1:%d", info.Port))
-
-	stdoutDone := make(chan struct{})
-	go func() {
-		defer close(stdoutDone)
-		a.copyChildLog(child, os.Stdout, reader, "child stdout")
-	}()
-	go a.waitShellGateway(active, stdoutDone, stderrDone)
-	return active, nil
-}
-
-func (a *app) copyChildLog(child *childProcess, out *os.File, src io.Reader, source string) {
-	n, err := io.Copy(io.MultiWriter(newTerminalSourceWriter(terminalMirror(out), source), guiLogWriter{a: a}), src)
-	if err != nil {
-		child.kill()
-		a.appendMainLogLine(fmt.Sprintf("%s after %d bytes: %v", source, n, err))
-	}
-}
-
 func (a *app) waitShellGateway(active *activeShellGateway, stdoutDone, stderrDone <-chan struct{}) {
 	defer active.child.closePipes()
 	err := active.child.wait()
@@ -1588,93 +1037,11 @@ func (a *app) waitShellGateway(active *activeShellGateway, stdoutDone, stderrDon
 	a.setButtons()
 }
 
-func (a *app) publishChild(child *childProcess) {
-	a.mu.Lock()
-	canceled := a.operationCanceled || a.closing
-	if !canceled {
-		a.current = child
-	}
-	a.mu.Unlock()
-	if canceled {
-		child.kill()
-	}
-}
-
-func (a *app) clearCurrentChild(child *childProcess) {
-	a.mu.Lock()
-	if a.current == child {
-		a.current = nil
-	}
-	a.mu.Unlock()
-}
-
-func (a *app) runChild(args []string, captureStdout bool) ([]byte, int, error) {
-	a.mu.Lock()
-	canceled := a.operationCanceled || a.closing
-	a.mu.Unlock()
-	if canceled {
-		return nil, -1, context.Canceled
-	}
-	a.appendMainLogLine("command: " + formatChildCommand(a.exe, args))
-	child, stdout, stderr, err := startChild(a.exe, args)
-	if err != nil {
-		return nil, 1, err
-	}
-	a.publishChild(child)
-	a.appendMainLogLine("spawn: " + childDescription(args))
-
-	defer child.closePipes()
-	defer a.clearCurrentChild(child)
-	var stdoutBuf bytes.Buffer
-	copyDone := make(chan error, 2)
-	copyOutput := func(dst io.Writer, src io.Reader, name string) {
-		n, copyErr := io.Copy(dst, src)
-		if copyErr != nil {
-			child.kill()
-			copyErr = fmt.Errorf("%s after %d bytes: %w", name, n, copyErr)
-		}
-		copyDone <- copyErr
-	}
-	var stdoutWriter io.Writer = io.MultiWriter(newTerminalSourceWriter(terminalMirror(os.Stdout), "child stdout"), guiLogWriter{a: a})
-	if captureStdout {
-		stdoutWriter = &stdoutBuf
-	}
-	go copyOutput(stdoutWriter, stdout, "child stdout")
-	go copyOutput(io.MultiWriter(newTerminalSourceWriter(terminalMirror(os.Stderr), "child stderr"), guiLogWriter{a: a}), stderr, "child stderr")
-
-	// We own these pipes, so Wait cannot truncate the final hash/list result.
-	// Close the Job as soon as the direct child exits, then drain its tail. An
-	// escaped descendant holding a write handle cannot keep the GUI busy forever.
-	err = child.wait()
-	waitErr := err
-	drainTimer := time.AfterFunc(2*time.Second, child.closePipes)
-	var copyErr error
-	for i := 0; i < 2; i++ {
-		if e := <-copyDone; e != nil && copyErr == nil {
-			copyErr = e
-		}
-	}
-	drainTimer.Stop()
-	if copyErr != nil {
-		a.appendMainLogLine(copyErr.Error())
-		if err == nil {
-			err = copyErr
-		}
-	}
-	code := 0
-	if waitErr != nil {
-		code = 1
-		if exitErr, ok := waitErr.(*exec.ExitError); ok {
-			code = exitErr.ExitCode()
-		}
-	}
-	a.appendMainLogLine(fmt.Sprintf("exit code: %d", code))
-	return stdoutBuf.Bytes(), code, err
-}
-
 func startChild(executable string, args []string) (*childProcess, io.ReadCloser, io.ReadCloser, error) {
 	cmd := exec.Command(executable, args...)
 	cmd.Stdin = os.Stdin
+	// Ask the child for machine-readable progress records (see progress.go).
+	cmd.Env = append(os.Environ(), progressEnv)
 	stdout, stdoutWrite, err := os.Pipe()
 	if err != nil {
 		return nil, nil, nil, err
@@ -1737,44 +1104,19 @@ func createKillOnCloseJob() (windows.Handle, error) {
 	return job, nil
 }
 
-func (a *app) killCurrent() {
-	a.mu.Lock()
-	a.operationCanceled = true
-	child := a.current
-	cancel := a.hashCancel
-	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if child != nil {
-		child.kill()
-	}
-}
-
-func (a *app) killShellGateway() {
-	a.mu.Lock()
-	active := a.shellGateway
-	a.mu.Unlock()
-	if active != nil {
-		active.child.kill()
-	}
-}
-
 func (a *app) setButtons() {
 	a.mu.Lock()
-	enabled := !a.busy && a.selection.valid() && a.remoteNav.Current != ""
-	localNewDirEnabled := !a.busy && a.localNav.Current != ""
-	remoteNewDirEnabled := !a.busy && a.remoteNav.Current != ""
-	localDeleteEnabled := !a.busy && a.selection.valid() && a.selection.Side == sideLocal
-	remoteDeleteEnabled := !a.busy && a.selection.valid() && a.selection.Side == sideRemote && a.remoteNav.Current != ""
-	localHashEnabled := hashSelectionEnabled(a.selection, sideLocal, a.busy, a.localNav.Current)
-	remoteHashEnabled := hashSelectionEnabled(a.selection, sideRemote, a.busy, a.remoteNav.Current)
+	// Work is queued, so controls stay usable while tasks run.
+	enabled := a.selection.valid() && a.remoteNav.Current != ""
+	localNewDirEnabled := a.localNav.Current != ""
+	remoteNewDirEnabled := a.remoteNav.Current != ""
+	localDeleteEnabled := a.selection.valid() && a.selection.Side == sideLocal
+	remoteDeleteEnabled := a.selection.valid() && a.selection.Side == sideRemote && a.remoteNav.Current != ""
+	localHashEnabled := hashSelectionEnabled(a.selection, sideLocal, false, a.localNav.Current)
+	remoteHashEnabled := hashSelectionEnabled(a.selection, sideRemote, false, a.remoteNav.Current)
 	localRenameEnabled := localDeleteEnabled && selectionSingle(a.selection)
 	remoteRenameEnabled := remoteDeleteEnabled && selectionSingle(a.selection)
 	rsyncEnabled := a.rsyncAvailable
-	puttyEnabled := !a.busy
-	xshellEnabled := !a.busy
-	secureEnabled := !a.busy
 	selection := a.selection
 	a.mu.Unlock()
 	a.ui(func() {
@@ -1790,9 +1132,6 @@ func (a *app) setButtons() {
 		a.remoteRename.SetEnabled(remoteRenameEnabled)
 		a.localDelete.SetEnabled(localDeleteEnabled)
 		a.remoteDelete.SetEnabled(remoteDeleteEnabled)
-		a.puttyButton.SetEnabled(puttyEnabled)
-		a.xshellButton.SetEnabled(xshellEnabled)
-		a.secureButton.SetEnabled(secureEnabled)
 	})
 }
 
@@ -1815,60 +1154,6 @@ func transferButtonText(protocol string, selection selectionState) string {
 	}
 }
 
-func (a *app) setStatus(status string) {
-	a.ui(func() { a.status.SetText(status) })
-	a.appendLogLine(status)
-}
-
-func (a *app) appendLogLine(line string) {
-	a.appendLogLineFrom("gui", line)
-}
-
-func (a *app) appendMainLogLine(line string) {
-	a.appendLogLineFrom("main", line)
-}
-
-func (a *app) appendLogLineFrom(source, line string) {
-	now := time.Now().Format("15:04:05")
-	a.appendLogText(now + " " + line + "\r\n")
-	writeTerminalLogLine(source, now, line)
-	dropped := terminalStdout.droppedBytes() + terminalStderr.droppedBytes()
-	a.mu.Lock()
-	previous := a.terminalDropped
-	a.terminalDropped = dropped
-	a.mu.Unlock()
-	if dropped > previous {
-		a.appendLogText(fmt.Sprintf("%s terminal mirror omitted %d bytes (blocked, full, or failed); pipe draining continues\r\n", now, dropped-previous))
-	}
-}
-
-func (a *app) appendLogText(text string) {
-	if text == "" {
-		return
-	}
-	a.logPending.append(text, func() {
-		a.ui(func() {
-			text := a.logPending.take()
-			if text == "" || a.log == nil {
-				return
-			}
-			a.logText = logTail(a.logText+text, guiRetainedLogBytes)
-			_ = a.log.SetText(a.logText)
-			end := a.log.TextLength()
-			a.log.SetTextSelection(end, end)
-			a.log.ScrollToCaret()
-		})
-	})
-}
-
-func (a *app) clearLog() {
-	a.ui(func() {
-		a.logPending.clear(false)
-		a.logText = ""
-		a.log.SetText("")
-	})
-}
-
 func (a *app) ui(fn func()) {
 	a.mu.Lock()
 	closing := a.closing
@@ -1883,17 +1168,6 @@ func (a *app) ui(fn func()) {
 			}
 		})
 	}
-}
-
-type guiLogWriter struct {
-	a *app
-}
-
-func (w guiLogWriter) Write(p []byte) (int, error) {
-	text := strings.ReplaceAll(string(p), "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\n", "\r\n")
-	w.a.appendLogText(text)
-	return len(p), nil
 }
 
 type terminalSourceWriter struct {
@@ -1989,13 +1263,6 @@ func entryDisplays(entries []fileEntry) []string {
 	return result
 }
 
-func remoteJoin(dir, name string) string {
-	if dir == "" || dir == "/" {
-		return "/" + name
-	}
-	return path.Join(dir, name)
-}
-
 func remoteParent(dir string) string {
 	if dir == "" || dir == "/" {
 		return "/"
@@ -2031,4 +1298,54 @@ func childDescription(args []string) string {
 		}
 	}
 	return "flyssh subprocess"
+}
+
+// ---- Logging ----------------------------------------------------------------
+
+func (a *app) appendLogLine(line string) {
+	a.appendLogEntry(logInfo, "gui", line)
+}
+
+func (a *app) appendLogLineLevel(level logLevel, line string) {
+	a.appendLogEntry(level, "gui", line)
+}
+
+// appendMainLogLine records launcher diagnostics (commands, exit codes). They
+// are debug-level unless their text signals a problem.
+func (a *app) appendMainLogLine(line string) {
+	level := classifyLine(line)
+	if level == logInfo {
+		level = logDebug
+	}
+	a.appendLogEntry(level, "main", line)
+}
+
+func (a *app) appendLogEntry(level logLevel, source, text string) {
+	text = strings.TrimRight(text, "\r\n")
+	a.mu.Lock()
+	if a.logs == nil {
+		a.logs = newLogStore(20000)
+	}
+	store := a.logs
+	a.mu.Unlock()
+	entry := store.add(level, source, text)
+	// Child output is already mirrored verbatim by terminalSourceWriter.
+	if source == "gui" || source == "main" {
+		writeTerminalLogLine(source, entry.Time.Format("15:04:05"), text)
+	}
+	dropped := terminalStdout.droppedBytes() + terminalStderr.droppedBytes()
+	a.mu.Lock()
+	previous := a.terminalDropped
+	a.terminalDropped = dropped
+	a.mu.Unlock()
+	if dropped > previous {
+		a.pushLog(store.add(logWarn, "main", fmt.Sprintf("terminal mirror omitted %d bytes (blocked, full, or failed); pipe draining continues", dropped-previous)))
+	}
+	a.pushLog(entry)
+}
+
+func (a *app) pushLog(entry logEntry) {
+	if a.logQueue.push(entry) {
+		a.ui(a.flushLog)
+	}
 }

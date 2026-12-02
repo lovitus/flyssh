@@ -304,7 +304,12 @@ func buildTransferArgs(protocol string, upload bool, directory bool, sources []s
 		} else {
 			flag = "--rsync-download"
 		}
-		parts = append(parts, "-avh")
+		// A relative partial directory lives on the receiving side, beside each
+		// destination file. Keep it stable across retries and keep incomplete
+		// data separate from an existing destination until rsync succeeds.
+		// --info=progress2 adds whole-transfer progress lines that the GUI turns
+		// into a progress bar; they are filtered out of the visible log.
+		parts = append(parts, "-avh", "--partial-dir=.flyssh-partial", "--info=progress2")
 	default:
 		return "", "", fmt.Errorf("unsupported transfer protocol: %s", protocol)
 	}
@@ -316,6 +321,22 @@ func buildTransferArgs(protocol string, upload bool, directory bool, sources []s
 	}
 	parts = append(parts, shellQuote(target))
 	return flag, strings.Join(parts, " "), nil
+}
+
+const rsyncResumeFailureNotice = "Retry the same sources to the same destination to reuse any saved partial data. Cancellation or closing the window may prevent partial data from being saved. .flyssh-partial is reserved for rsync recovery data; do not use it as a source data directory."
+
+func transferFailureStatus(args []string, code int, err error) string {
+	status := fmt.Sprintf("transfer failed (%d): %v", code, err)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--rsync-upload" || arg == "--rsync-download" {
+			return fmt.Sprintf("rsync failed (%d); retry same sources/destination to reuse any saved partial data (see log)", code)
+		}
+		if optionConsumesNextArg(arg) && i+1 < len(args) {
+			i++
+		}
+	}
+	return status
 }
 
 func buildRemoteDeleteCommand(targets []string) (string, error) {
