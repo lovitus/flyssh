@@ -1,13 +1,13 @@
 Package: flyssh
-Version: 2.0.16-1
+Version: 2.0.17-1
 Architecture: amd64
 Maintainer: FlySSH Maintainers <noreply@github.com>
-Installed-Size: 17132
-Filename: pool/main/f/flyssh/flyssh_2.0.16_amd64.deb
-Size: 13917088
-MD5sum: 6b743cce416bf13be764e01e969f0373
-SHA1: 0a7047682901632960a849f6f46793d418393852
-SHA256: 8c0375922ddb234c9659df89934eaef6786f6ebcc5177f5fc6e7d26b5ef4a215
+Installed-Size: 17152
+Filename: pool/main/f/flyssh/flyssh_2.0.17_amd64.deb
+Size: 13919158
+MD5sum: 1ccb48e3dc20b463888aef851fcf94e0
+SHA1: 0cec22608548913921afd5a1f0ededdbabb01f9f
+SHA256: 5f0e39c4a52587271c12867bcacf1db8049676275d4d0acd5e0acd08038125f1
 Section: utils
 Priority: optional
 Homepage: https://github.com/lovitus/flyssh
