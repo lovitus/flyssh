@@ -1,25 +1,25 @@
 {
-  "version": "2.0.16",
+  "version": "2.0.17",
   "description": "Portable SSH client with SOCKS, multi-hop, transfer GUI, gateway, and mosh.",
   "homepage": "https://github.com/lovitus/flyssh",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/lovitus/flyssh/releases/download/v2.0.16/flyssh-2.0.16-windows-amd64.exe.zip",
-      "hash": "da91895aef93d773d3e50d03d9a76e12824a3a1dfae2d2f8d1b459a52c717fc9",
+      "url": "https://github.com/lovitus/flyssh/releases/download/v2.0.17/flyssh-2.0.17-windows-amd64.exe.zip",
+      "hash": "306642ad59c0dc34c37db2b31b0d791ea5b87aba0449c31c2d1e575bd04116b7",
       "bin": [
         [
-          "flyssh-2.0.16-windows-amd64.exe",
+          "flyssh-2.0.17-windows-amd64.exe",
           "flyssh"
         ]
       ]
     },
     "arm64": {
-      "url": "https://github.com/lovitus/flyssh/releases/download/v2.0.16/flyssh-2.0.16-windows-arm64.exe.zip",
-      "hash": "ce75798972468a35ecd7424be3cc5b1beb424d702ec0ec64e038eb7797808dd4",
+      "url": "https://github.com/lovitus/flyssh/releases/download/v2.0.17/flyssh-2.0.17-windows-arm64.exe.zip",
+      "hash": "69c21256f00b7b512f1dd71be6a7832167342f4fa5ce4fe608d9bc2dfeb19747",
       "bin": [
         [
-          "flyssh-2.0.16-windows-arm64.exe",
+          "flyssh-2.0.17-windows-arm64.exe",
           "flyssh"
         ]
       ]
